@@ -727,6 +727,18 @@ class PositionExecutor(ExecutorBase):
             "open_order_last_update": self._open_order.last_update_timestamp if self._open_order else None,
             "order_ids": [order.order_id for order in [self._open_order, self._close_order, self._take_profit_limit_order] if order],
             "held_position_orders": self._held_position_orders,
+            "take_profit_order_open": bool(
+                self._take_profit_limit_order
+                and self._take_profit_limit_order.is_open
+                and self._take_profit_limit_order.price is not None
+            ),
+            "take_profit_order_price": (
+                str(self._take_profit_limit_order.price)
+                if self._take_profit_limit_order
+                and self._take_profit_limit_order.is_open
+                and self._take_profit_limit_order.price is not None
+                else None
+            ),
         }
 
     def to_format_status(self, scale=1.0):

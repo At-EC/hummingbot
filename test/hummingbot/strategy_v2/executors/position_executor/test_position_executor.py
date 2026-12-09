@@ -603,6 +603,16 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(custom_info["side"], position_config.side)
         self.assertEqual(custom_info["current_retries"], executor._current_retries)
         self.assertEqual(custom_info["max_retries"], executor._max_retries)
+        self.assertFalse(custom_info["take_profit_order_open"])
+        self.assertIsNone(custom_info["take_profit_order_price"])
+
+        open_tp = MagicMock()
+        open_tp.is_open = True
+        open_tp.price = Decimal("105")
+        executor._take_profit_limit_order = open_tp
+        custom_info = executor.get_custom_info()
+        self.assertTrue(custom_info["take_profit_order_open"])
+        self.assertEqual(custom_info["take_profit_order_price"], "105")
 
     def test_cancel_close_order_and_process_cancel_event(self):
         position_config = self.get_position_config_market_long()
