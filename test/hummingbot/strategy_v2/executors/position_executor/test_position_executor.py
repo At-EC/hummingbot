@@ -1,3 +1,4 @@
+import time
 from decimal import Decimal
 from test.isolated_asyncio_wrapper_test_case import IsolatedAsyncioWrapperTestCase
 from unittest.mock import MagicMock, PropertyMock, patch
@@ -8,9 +9,15 @@ from hummingbot.core.data_type.common import OrderType, PositionAction, Position
 from hummingbot.core.data_type.in_flight_order import InFlightOrder, OrderState, TradeUpdate
 from hummingbot.core.data_type.order_candidate import OrderCandidate
 from hummingbot.core.data_type.trade_fee import AddedToCostTradeFee, TokenAmount
-from hummingbot.core.event.events import BuyOrderCompletedEvent, MarketOrderFailureEvent, OrderCancelledEvent
+from hummingbot.core.event.events import (
+    BuyOrderCompletedEvent,
+    MarketOrderFailureEvent,
+    OrderCancelledEvent,
+    OrderFilledEvent,
+)
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
 from hummingbot.strategy_v2.executors.position_executor.position_executor import PositionExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -966,3 +973,60 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.assertEqual(executor.status, RunnableStatus.TERMINATED)
         held_ids = {order["client_order_id"] for order in executor._held_position_orders}
         self.assertEqual(held_ids, {"OID-ENTRY"})
+
+    def test_budget_pause_ignores_events_for_other_orders(self):
+        OrderBudgetGuard.reset()
+        executor = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        executor.config.controller_id = "budget-bot"
+        executor.get_in_flight_order = MagicMock(return_value=None)
+        executor._open_order = TrackedOrder("OID-OURS")
+        now = time.time()
+        executor.process_order_failed_event(None, None, MarketOrderFailureEvent(
+            timestamp=1, order_id="OID-OTHER", order_type=OrderType.LIMIT,
+            error_message="insufficient balance",
+        ))
+        self.assertFalse(OrderBudgetGuard.is_paused("budget-bot", now, side=TradeType.BUY))
+
+        executor.process_order_failed_event(None, None, MarketOrderFailureEvent(
+            timestamp=1, order_id="OID-OURS", order_type=OrderType.LIMIT,
+            error_message="insufficient balance",
+        ))
+        self.assertTrue(OrderBudgetGuard.is_paused("budget-bot", now, side=TradeType.BUY))
+
+        executor._open_order = TrackedOrder("OID-OURS")
+        executor.process_order_filled_event(None, None, OrderFilledEvent(
+            timestamp=2, order_id="OID-OTHER", trading_pair="ETH-USDT",
+            trade_type=TradeType.BUY, order_type=OrderType.LIMIT,
+            price=Decimal("100"), amount=Decimal("1"), trade_fee=MagicMock(),
+        ))
+        self.assertTrue(OrderBudgetGuard.is_paused("budget-bot", now, side=TradeType.BUY))
+
+        executor.process_order_filled_event(None, None, OrderFilledEvent(
+            timestamp=3, order_id="OID-OURS", trading_pair="ETH-USDT",
+            trade_type=TradeType.BUY, order_type=OrderType.LIMIT,
+            price=Decimal("100"), amount=Decimal("1"), trade_fee=MagicMock(),
+        ))
+        self.assertFalse(OrderBudgetGuard.is_paused("budget-bot", now, side=TradeType.BUY))
+        OrderBudgetGuard.reset()
+
+    def test_open_order_is_not_queued_until_budget_returns(self):
+        OrderBudgetGuard.reset()
+        executor = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        executor.config.controller_id = "budget-bot"
+        OrderBudgetGuard.note_no_budget(
+            "budget-bot", time.time(), 300, "insufficient balance", side=TradeType.BUY,
+        )
+        short = MagicMock()
+        short.amount = Decimal("0")
+        funded = MagicMock()
+        funded.amount = Decimal("1")
+        executor.adjust_order_candidates = MagicMock(side_effect=[[short], [funded]])
+
+        executor.place_open_order()
+        self.strategy.buy.assert_not_called()
+        self.assertIsNone(executor._open_order)
+
+        executor.place_open_order()
+        self.strategy.buy.assert_called_once()
+        self.assertIsNotNone(executor._open_order)
+        OrderBudgetGuard.reset()

@@ -13,6 +13,7 @@ from hummingbot.strategy_v2.executors.validation import (
     require_directional_side,
     require_market_order_type,
     require_non_empty,
+    require_non_negative,
     require_positive,
     require_trading_pair,
 )
@@ -84,6 +85,8 @@ class PositionExecutorConfig(ExecutorConfigBase):
     leverage: int = 1
     activation_bounds: Optional[List[Decimal]] = None
     level_id: Optional[str] = None
+    min_order_amount_quote: Decimal = Decimal("0")
+    no_budget_retry_seconds: int = 300
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
     @model_validator(mode="after")
@@ -96,4 +99,6 @@ class PositionExecutorConfig(ExecutorConfigBase):
         require_positive("entry_price", self.entry_price)
         require_at_least("leverage", self.leverage, 1)
         require_all_positive("activation_bounds", self.activation_bounds)
+        require_non_negative("min_order_amount_quote", self.min_order_amount_quote)
+        require_at_least("no_budget_retry_seconds", self.no_budget_retry_seconds, 1)
         return self

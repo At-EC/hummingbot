@@ -14,7 +14,9 @@ from hummingbot.core.data_type.common import (
     PriceType,
     TradeType,
 )
+from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.strategy_v2.controllers.controller_base import ControllerBase, ControllerConfigBase
+from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
@@ -70,6 +72,15 @@ class PMMisterApolloConfig(ControllerConfigBase):
     # uses tp_order_distance_tolerance_pct. 0 keeps the normal gap on the middle side too.
     tp_order_middle_closed_side_distance_tolerance_pct: Decimal = Field(
         default=Decimal("0"), ge=0, lt=1, json_schema_extra={"is_updatable": True}
+    )
+    # Skip a level whose quote notional is below this amount. 0 disables the check.
+    min_order_amount_quote: Decimal = Field(
+        default=Decimal("0"), ge=0, json_schema_extra={"is_updatable": True}
+    )
+    # Seconds to wait after a confirmed budget error before that side can place again.
+    # A fill on the paused side clears the wait immediately.
+    no_budget_retry_seconds: int = Field(
+        default=300, ge=1, json_schema_extra={"is_updatable": True}
     )
     open_order_type: Optional[OrderType] = Field(default=OrderType.LIMIT_MAKER, json_schema_extra={"is_updatable": True})
     max_active_executors_by_level: Optional[int] = Field(default=4, json_schema_extra={"is_updatable": True})
@@ -188,6 +199,20 @@ class PMMisterApolloConfig(ControllerConfigBase):
         if v is None or v == "":
             return Decimal("0")
         return Decimal(str(v))
+
+    @field_validator("min_order_amount_quote", mode="before")
+    @classmethod
+    def parse_min_order_amount_quote(cls, v):
+        if v is None or v == "":
+            return Decimal("0")
+        return Decimal(str(v))
+
+    @field_validator("no_budget_retry_seconds", mode="before")
+    @classmethod
+    def parse_no_budget_retry_seconds(cls, v):
+        if v is None or v == "":
+            return 300
+        return int(v)
 
     @field_validator('price_distance_tolerance', 'refresh_tolerance', 'tolerance_scaling', mode="before")
     @classmethod
@@ -956,6 +981,10 @@ class PMMisterApollo(ControllerBase):
         levels_to_execute = self.processed_data.get("levels_to_execute", [])
         if not levels_to_execute:
             return create_actions
+        OrderBudgetGuard.clear_resume_if_owner_inactive(
+            self.config.id,
+            {executor.id for executor in self.executors_info if getattr(executor, "is_active", False)},
+        )
 
         buy_spreads, buy_amounts_quote = self.config.get_spreads_and_amounts_in_quote(TradeType.BUY)
         sell_spreads, sell_amounts_quote = self.config.get_spreads_and_amounts_in_quote(TradeType.SELL)
@@ -1299,6 +1328,52 @@ class PMMisterApollo(ControllerBase):
             return False
         return self._is_tp_distance_conflict(expected_tp_price, tp_side)
 
+    def _budget_is_sufficient(self, side: TradeType, amount: Decimal, price: Decimal) -> Optional[bool]:
+        """Ask the connector whether this order fits the current balance.
+
+        Args:
+            side: Order side to fund.
+            amount: Base size.
+            price: Order price.
+
+        Returns:
+            ``True`` when the budget checker leaves a positive amount, ``False`` when it
+            sizes the order to zero, and ``None`` when the balance cannot be read.
+        """
+        connectors = getattr(self.market_data_provider, "connectors", None) or {}
+        connector = connectors.get(self.config.connector_name)
+        checker = getattr(connector, "budget_checker", None)
+        if checker is None or amount is None or price is None:
+            return None
+        try:
+            is_maker = self.config.open_order_type.is_limit_type()
+            if self.config.connector_name.endswith("perpetual"):
+                candidate = PerpetualOrderCandidate(
+                    trading_pair=self.config.trading_pair,
+                    is_maker=is_maker,
+                    order_type=self.config.open_order_type,
+                    order_side=side,
+                    amount=amount,
+                    price=price,
+                    leverage=Decimal(self.config.leverage),
+                )
+            else:
+                candidate = OrderCandidate(
+                    trading_pair=self.config.trading_pair,
+                    is_maker=is_maker,
+                    order_type=self.config.open_order_type,
+                    order_side=side,
+                    amount=amount,
+                    price=price,
+                )
+            adjusted = checker.adjust_candidates([candidate])
+            sized = adjusted[0].amount
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return None
+        if sized is None:
+            return None
+        return sized > 0
+
     def _positive_quote(self, price_type: PriceType) -> Optional[Decimal]:
         """Read one book side as a positive finite price.
 
@@ -1332,13 +1407,36 @@ class PMMisterApollo(ControllerBase):
             side. The gap is ``tp_order_distance_tolerance_pct`` on both sides. When
             ``tp_order_middle_closed_side_distance_tolerance_pct`` is above 0, it replaces
             that gap on the middle-facing side of the lowest buy-entry take-profit and the
-            highest sell-entry take-profit. Callers skip ``None`` and keep the other levels.
+            highest sell-entry take-profit. ``None`` is also returned when this side is in a
+            budget pause or ``abs(amount * price)`` is below ``min_order_amount_quote``.
+            Callers skip ``None`` and keep the other levels.
         """
+        now = self.market_data_provider.time()
+        trade_type = self.get_trade_type_from_level_id(level_id)
+        if OrderBudgetGuard.resume_blocks(self.config.id, trade_type):
+            return None
+        if OrderBudgetGuard.is_paused(self.config.id, now, side=trade_type):
+            # One waiting executor sends its own order when funds return.
+            # Do not create more beside it, and do not queue a stack of new ones.
+            if self._has_active_executor(trade_type):
+                return None
+            restored = OrderBudgetGuard.observe_budget(
+                self.config.id, now, side=trade_type,
+                sufficient=self._budget_is_sufficient(trade_type, amount, price),
+            )
+            if not restored:
+                return None
+        allowed, reason = OrderBudgetGuard.check_minimum(
+            self.config.id, amount, price, self.config.min_order_amount_quote
+        )
+        if not allowed:
+            if OrderBudgetGuard.should_log(self.config.id, reason, now):
+                self.logger().warning(reason)
+            return None
         if self._is_expected_tp_distance_conflict(level_id, price):
             return None
-        trade_type = self.get_trade_type_from_level_id(level_id)
-        return PositionExecutorConfig(
-            timestamp=self.market_data_provider.time(),
+        executor_config = PositionExecutorConfig(
+            timestamp=now,
             level_id=level_id,
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
@@ -1347,7 +1445,29 @@ class PMMisterApollo(ControllerBase):
             triple_barrier_config=self.config.triple_barrier_config,
             leverage=self.config.leverage,
             side=trade_type,
+            controller_id=self.config.id,
+            min_order_amount_quote=self.config.min_order_amount_quote,
+            no_budget_retry_seconds=self.config.no_budget_retry_seconds,
         )
+        OrderBudgetGuard.claim_resume(self.config.id, trade_type, executor_config.id)
+        return executor_config
+
+    def _has_active_executor(self, side: TradeType) -> bool:
+        """Report whether this side already has a live executor.
+
+        Args:
+            side: Entry side to look for.
+
+        Returns:
+            ``True`` when an active executor on ``side`` can send the resumed order itself.
+        """
+        for executor in self.executors_info:
+            if not getattr(executor, "is_active", False):
+                continue
+            entry = getattr(getattr(executor, "config", None), "side", None)
+            if entry == side:
+                return True
+        return False
 
     def _is_accumulation_side(self, trade_type: TradeType) -> bool:
         """Returns True if trade_type is the side that accumulates position.
@@ -1411,6 +1531,8 @@ class PMMisterApollo(ControllerBase):
             "trading_executors": executor_stats.get("total_trading", 0),
             "executable_buy_levels": can_buy,
             "executable_sell_levels": can_sell,
+            "min_order_amount_quote": str(self.config.min_order_amount_quote),
+            **OrderBudgetGuard.snapshot(self.config.id, self.market_data_provider.time()),
         }
 
     # ── Status display ────────────────────────────────────────────────────

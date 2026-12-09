@@ -53,3 +53,38 @@ tp_order_middle_closed_side_distance_tolerance_pct: '0.0005'
 ```
 
 With these values, a normal open take-profit blocks 0.1% on both sides. The lowest sell take-profit blocks 0.05% below it and 0.1% above it. The highest buy take-profit blocks 0.05% above it and 0.1% below it.
+
+## Order size and budget
+
+### `min_order_amount_quote`
+
+| | |
+|---|---|
+| Default | `0` |
+| Range | `0` or greater |
+| Live update | yes |
+
+Minimum quote notional, `abs(amount * price)`. A level below it is skipped. A notional equal to the minimum is allowed. The same check runs again before the position executor sends the entry or the limit take-profit. `0` turns the check off.
+
+A skipped level is not cancelled and is not disabled. A later tick places it when the notional is large enough. Other levels are not affected.
+
+### `no_budget_retry_seconds`
+
+| | |
+|---|---|
+| Default | `300` |
+| Range | `1` or greater |
+| Live update | yes |
+
+After a confirmed budget or balance error, that order side waits this many seconds before a new entry or take-profit. The other side is not paused.
+
+The wait starts when the error text contains one of: `no budget`, `not enough budget`, `insufficient balance`, `insufficient funds`, `balance is insufficient`, or `-2010`. Other errors do not pause.
+
+A fill on the paused side clears the wait immediately. Otherwise it ends at `paused_at + no_budget_retry_seconds`. While the wait is active, that side does not create another executor and does not send another entry or take-profit, so orders do not pile up.
+
+If the balance check reports a shortage and a later check shows the account can fund the order, the wait ends and one order on that side is sent. Further orders on that side wait until that order fills or fails, so a thin balance does not open every level at once. The other side is not held. A balance check that never reports the shortage does not clear the wait early, so a failed order is not retried on every tick. The pause is kept in memory for this controller only and is cleared on restart. Cancels, refreshes, and a global risk close are not paused.
+
+```yaml
+min_order_amount_quote: '10'
+no_budget_retry_seconds: 300
+```

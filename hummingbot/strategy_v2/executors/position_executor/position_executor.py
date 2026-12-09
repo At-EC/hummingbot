@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from decimal import Decimal
 from typing import Dict, List, Optional, Union
 
@@ -17,6 +18,7 @@ from hummingbot.core.event.events import (
 )
 from hummingbot.logger import HummingbotLogger
 from hummingbot.strategy.strategy_v2_base import StrategyV2Base
+from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
 from hummingbot.strategy_v2.executors.executor_base import ExecutorBase
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
 from hummingbot.strategy_v2.models.base import RunnableStatus
@@ -440,18 +442,111 @@ class PositionExecutor(ExecutorBase):
         else:
             return True
 
+    def _owns_order(self, order_id: str) -> bool:
+        """Report whether this executor placed ``order_id``.
+
+        Args:
+            order_id: Client order id from a market event.
+
+        Returns:
+            ``True`` when the id is the open, close, or take-profit order tracked here.
+        """
+        return any(
+            tracked is not None and tracked.order_id == order_id
+            for tracked in (self._open_order, self._close_order, self._take_profit_limit_order)
+        )
+
+    def _budget_is_sufficient(self, amount, price, side) -> Optional[bool]:
+        """Ask the connector whether this order fits the current balance.
+
+        Args:
+            amount: Base size.
+            price: Order price.
+            side: Order side to fund.
+
+        Returns:
+            ``True`` when the budget checker leaves a positive amount, ``False`` when it
+            sizes the order to zero, and ``None`` when the balance cannot be read.
+        """
+        if amount is None or price is None or side is None:
+            return None
+        try:
+            is_maker = self.config.triple_barrier_config.open_order_type.is_limit_type()
+            if self.is_perpetual:
+                candidate = PerpetualOrderCandidate(
+                    trading_pair=self.config.trading_pair,
+                    is_maker=is_maker,
+                    order_type=self.config.triple_barrier_config.open_order_type,
+                    order_side=side,
+                    amount=amount,
+                    price=price,
+                    leverage=Decimal(self.config.leverage),
+                )
+            else:
+                candidate = OrderCandidate(
+                    trading_pair=self.config.trading_pair,
+                    is_maker=is_maker,
+                    order_type=self.config.triple_barrier_config.open_order_type,
+                    order_side=side,
+                    amount=amount,
+                    price=price,
+                )
+            adjusted = self.adjust_order_candidates(self.config.connector_name, [candidate])
+            sized = adjusted[0].amount
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return None
+        if sized is None:
+            return None
+        return sized > 0
+
+    def _order_creation_allowed(self, amount, price, side=None) -> bool:
+        """Reject an order that is paused for budget or below the quote minimum.
+
+        Args:
+            amount: Base size to place.
+            price: Order price.
+            side: Order side. A pause stored for this side, or without a side, blocks it.
+
+        Returns:
+            ``True`` when the order may be sent. ``False`` when this side is inside a
+            budget pause or the notional is below ``min_order_amount_quote``.
+        """
+        now = time.time()
+        if OrderBudgetGuard.resume_blocks(self.config.controller_id, side, self.config.id):
+            return False
+        if OrderBudgetGuard.is_paused(self.config.controller_id, now, side=side):
+            # Stay silent while the balance is short. The first order that sees funds
+            # after a shortage is the only one sent.
+            restored = OrderBudgetGuard.observe_budget(
+                self.config.controller_id, now, side=side,
+                sufficient=self._budget_is_sufficient(amount, price, side),
+            )
+            if not restored:
+                return False
+        allowed, reason = OrderBudgetGuard.check_minimum(
+            self.config.controller_id, amount, price, self.config.min_order_amount_quote
+        )
+        if not allowed and OrderBudgetGuard.should_log(self.config.controller_id, reason, now):
+            self.logger().warning(reason)
+        return allowed
+
     def place_open_order(self):
         """
         This method is responsible for placing the open order.
 
         :return: None
         """
+        price = self.entry_price
+        if not self._order_creation_allowed(self.config.amount, price, side=self.config.side):
+            return
+        if not OrderBudgetGuard.claim_resume(self.config.controller_id, self.config.side, self.config.id):
+            return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
             order_type=self.config.triple_barrier_config.open_order_type,
             amount=self.config.amount,
-            price=self.entry_price,
+            price=price,
             side=self.config.side,
             position_action=PositionAction.OPEN,
         )
@@ -567,11 +662,15 @@ class PositionExecutor(ExecutorBase):
 
         :return: None
         """
+        order_amount = self.amount_to_close
+        order_price = self.take_profit_price
+        if not self._order_creation_allowed(order_amount, order_price, side=self.close_order_side):
+            return
         order_id = self.place_order(
             connector_name=self.config.connector_name,
             trading_pair=self.config.trading_pair,
-            amount=self.amount_to_close,
-            price=self.take_profit_price,
+            amount=order_amount,
+            price=order_price,
             order_type=self.config.triple_barrier_config.take_profit_order_type,
             position_action=self.close_position_action,
             side=self.close_order_side,
@@ -667,6 +766,8 @@ class PositionExecutor(ExecutorBase):
         _total_executed_amount_backup, that can be used if the InFlightOrder
         is not available.
         """
+        if self._owns_order(event.order_id):
+            OrderBudgetGuard.note_fill(self.config.controller_id, side=event.trade_type)
         self.update_tracked_orders_with_order_id(event.order_id)
 
     def process_order_completed_event(self, _, market, event: Union[BuyOrderCompletedEvent, SellOrderCompletedEvent]):
@@ -701,6 +802,19 @@ class PositionExecutor(ExecutorBase):
         This method is responsible for processing the order failed event. Here we will add the InFlightOrder to the
         failed orders list.
         """
+        message = event.error_message or ""
+        if self._owns_order(event.order_id) and OrderBudgetGuard.is_no_budget_error(message):
+            failure_side = self.config.side
+            if ((self._take_profit_limit_order and event.order_id == self._take_profit_limit_order.order_id)
+                    or (self._close_order and event.order_id == self._close_order.order_id)):
+                failure_side = self.close_order_side
+            OrderBudgetGuard.note_no_budget(
+                self.config.controller_id,
+                time.time(),
+                self.config.no_budget_retry_seconds,
+                message,
+                side=failure_side,
+            )
         if self._open_order and event.order_id == self._open_order.order_id:
             self._failed_orders.append(self._open_order)
             self._open_order = None
@@ -717,7 +831,7 @@ class PositionExecutor(ExecutorBase):
             self.logger().error(f"Take profit order failed {event.order_id}. Retrying {self._current_retries}/{self._max_retries}")
 
     def get_custom_info(self) -> Dict:
-        return {
+        info = {
             "level_id": self.config.level_id,
             "current_position_average_price": self.entry_price,
             "side": self.config.side,
@@ -740,6 +854,9 @@ class PositionExecutor(ExecutorBase):
                 else None
             ),
         }
+        info.update(OrderBudgetGuard.snapshot(self.config.controller_id, time.time()))
+        info["min_order_amount_quote"] = str(self.config.min_order_amount_quote)
+        return info
 
     def to_format_status(self, scale=1.0):
         lines = []
@@ -826,7 +943,15 @@ class PositionExecutor(ExecutorBase):
         adjusted_order_candidates = self.adjust_order_candidates(self.config.connector_name, [order_candidate])
         if adjusted_order_candidates[0].amount == Decimal("0"):
             self.close_type = CloseType.INSUFFICIENT_BALANCE
-            self.logger().error("Not enough budget to open position.")
+            message = "Not enough budget to open position."
+            OrderBudgetGuard.note_no_budget(
+                self.config.controller_id,
+                time.time(),
+                self.config.no_budget_retry_seconds,
+                message,
+                side=self.config.side,
+            )
+            self.logger().error(message)
             self.stop()
 
     async def _sleep(self, delay: float):
