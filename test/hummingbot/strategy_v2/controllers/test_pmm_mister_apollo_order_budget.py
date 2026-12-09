@@ -1,5 +1,7 @@
 import asyncio
+import tempfile
 from decimal import Decimal
+from pathlib import Path
 from unittest import TestCase
 from unittest.mock import AsyncMock, MagicMock
 
@@ -90,6 +92,18 @@ class TestPMMisterApolloOrderBudget(TestCase):
         self.assertFalse(OrderBudgetGuard.is_paused("apollo-test", 100, side=TradeType.BUY))
         self.assertIsNone(controller.get_executor_config("buy_1", Decimal("10"), Decimal("2")))
         self.assertIsNotNone(controller.get_executor_config("sell_0", Decimal("10"), Decimal("2")))
+
+    def test_budget_state_reloads_after_save(self):
+        OrderBudgetGuard.note_no_budget(
+            "apollo-test", 100, 300, "insufficient balance", side=TradeType.BUY,
+        )
+        path = Path(tempfile.mkdtemp()) / "order_budget_state.json"
+        OrderBudgetGuard.save(path)
+        OrderBudgetGuard.reset()
+        self.assertFalse(OrderBudgetGuard.is_paused("apollo-test", 100, side=TradeType.BUY))
+        OrderBudgetGuard.load(path)
+        self.assertTrue(OrderBudgetGuard.is_paused("apollo-test", 100, side=TradeType.BUY))
+        path.unlink(missing_ok=True)
 
     def test_unusable_notional_does_not_raise(self):
         allowed, reason = OrderBudgetGuard.check_minimum("apollo-test", Decimal("1"), None, Decimal("0"))

@@ -1,4 +1,4 @@
-"""``hbot stop`` — gracefully stop the running bot (cancels open orders)."""
+"""``hbot stop`` — gracefully stop the running bot and keep its open position orders."""
 import os
 import signal
 import time
@@ -14,7 +14,7 @@ def stop(
     force: bool = typer.Option(False, "--force", help="SIGKILL if still alive after timeout."),
     as_json: bool = json_option(),
 ) -> None:
-    """Stop the bot gracefully, cancelling its open orders."""
+    """Stop the bot gracefully. Open position orders stay on the exchange and are reloaded on the next start."""
     if not bot.exists():
         fail("no bot has been started", ExitCode.NOT_FOUND)
 

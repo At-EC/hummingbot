@@ -236,6 +236,7 @@ class ExecutorOrchestrator:
         self.cached_performance = {}
         self.initial_positions_by_controller = initial_positions_by_controller or {}
         self._initial_positions_initialized = False
+        self._kept_orders_restored = False
         self._initialize_cached_performance()
 
     def _initialize_cached_performance(self):
@@ -326,6 +327,7 @@ class ExecutorOrchestrator:
             return
         self._initial_positions_initialized = True
         self._create_initial_positions()
+        self.restore_kept_position_executors()
 
     def _create_initial_positions(self):
         """
@@ -413,7 +415,12 @@ class ExecutorOrchestrator:
                     # flipping an LP mid-unwind from EARLY_STOP to POSITION_HOLD, which
                     # silently skips its close-out swap.
                     continue
-                executor.early_stop()
+                if executor.config.type == "position_executor":
+                    # Keep the entry and take-profit on the exchange. The next start
+                    # reloads the saved executor and tracks those order ids.
+                    executor.early_stop(keep_position=True)
+                else:
+                    executor.early_stop()
 
         # Wait for executors to finish, extending the deadline while any of them makes
         # observable progress. max_executors_close_attempts keeps its historical
@@ -507,7 +514,69 @@ class ExecutorOrchestrator:
         # Clear all positions after storing (avoid modifying list while iterating)
         self.positions_held.clear()
 
+    def restore_kept_position_executors(self):
+        """Reload position executors whose open orders were kept at the last stop.
+
+        Returns:
+            ``None``. Executors that have no saved order id are left in history.
+        """
+        if self._kept_orders_restored:
+            return
+        self._kept_orders_restored = True
+        from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
+        OrderBudgetGuard.load()
+        try:
+            recorder = MarketsRecorder.get_instance()
+        except Exception:
+            self.logger().warning("Kept orders were not reloaded because the market recorder is not available.")
+            return
+        from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
+        for controller_id in list(self.strategy.controllers.keys()):
+            try:
+                stored = recorder.get_executors_by_controller(controller_id)
+            except Exception:
+                self.logger().exception(f"Could not read kept executors for {controller_id}.")
+                continue
+            existing = {executor.config.id for executor in self.active_executors.get(controller_id, [])}
+            for info in stored:
+                custom = info.custom_info or {}
+                if not custom.get("kept_open_orders") or info.type != "position_executor":
+                    continue
+                if info.id in existing:
+                    continue
+                if not any(custom.get(key) for key in ("open_order_id", "take_profit_order_id", "close_order_id")):
+                    continue
+                config_data = info.config.model_dump() if hasattr(info.config, "model_dump") else info.config
+                if not isinstance(config_data, dict):
+                    continue
+                config_data["id"] = info.id
+                config_data["controller_id"] = controller_id
+                try:
+                    config = PositionExecutorConfig(**config_data)
+                except Exception:
+                    self.logger().exception(f"Could not rebuild kept executor {info.id}.")
+                    continue
+                executor = PositionExecutor(
+                    strategy=self.strategy,
+                    config=config,
+                    update_interval=self.executors_update_interval,
+                    max_retries=self.executors_max_retries,
+                )
+                executor.restore_tracked_orders(
+                    open_order_id=custom.get("open_order_id"),
+                    take_profit_order_id=custom.get("take_profit_order_id"),
+                    close_order_id=custom.get("close_order_id"),
+                )
+                executor.start()
+                self.active_executors.setdefault(controller_id, []).append(executor)
+                self.logger().info(f"Reloaded kept orders for executor {info.id}.")
+
     def store_all_executors(self):
+        from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
+        try:
+            OrderBudgetGuard.save()
+        except OSError:
+            self.logger().exception("Could not save the budget pause. Executor records will still be stored.")
         for controller_id, executors_list in self.active_executors.items():
             for executor in executors_list:
                 # Store the executor in the database

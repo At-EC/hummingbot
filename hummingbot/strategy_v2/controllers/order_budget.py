@@ -1,6 +1,10 @@
+import json
 import time
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Optional
+
+from hummingbot.core.data_type.common import TradeType
 
 
 class OrderBudgetGuard:
@@ -11,6 +15,7 @@ class OrderBudgetGuard:
     """
 
     _states = {}
+    _state_path = Path("data") / "order_budget_state.json"
     _error_tokens = (
         "no budget",
         "not enough budget",
@@ -229,6 +234,69 @@ class OrderBudgetGuard:
         state["resume_at"] = None
         state.pop("resume_owner", None)
         state.pop("resume_side", None)
+
+    @classmethod
+    def save(cls, path=None):
+        """Write the in-memory pauses so the next process can reload them.
+
+        Args:
+            path: File to write. Defaults to ``data/order_budget_state.json``.
+
+        Returns:
+            ``None``.
+        """
+        target = Path(path) if path is not None else cls._state_path
+        payload = {}
+        for controller_id, state in cls._states.items():
+            pauses = {}
+            for side, pause in state.get("pauses", {}).items():
+                key = "ALL" if side is None else getattr(side, "name", str(side))
+                stored = dict(pause)
+                stored["side"] = key
+                pauses[key] = stored
+            payload[controller_id] = {
+                "pauses": pauses,
+                "last_error": state.get("last_error"),
+                "last_skip_reason": state.get("last_skip_reason"),
+                "resume_side": getattr(state.get("resume_side"), "name", None),
+                "resume_owner": state.get("resume_owner"),
+            }
+        target.parent.mkdir(parents=True, exist_ok=True)
+        temporary = target.with_suffix(target.suffix + ".tmp")
+        temporary.write_text(json.dumps(payload))
+        temporary.replace(target)
+
+    @classmethod
+    def load(cls, path=None):
+        """Replace the in-memory pauses with the last saved file.
+
+        Args:
+            path: File to read. Defaults to ``data/order_budget_state.json``.
+
+        Returns:
+            ``None``. A missing file leaves the current memory state unchanged.
+        """
+        target = Path(path) if path is not None else cls._state_path
+        if not target.exists():
+            return
+        payload = json.loads(target.read_text())
+        loaded = {}
+        for controller_id, state in payload.items():
+            pauses = {}
+            for key, pause in state.get("pauses", {}).items():
+                side = None if key == "ALL" else TradeType[key]
+                stored = dict(pause)
+                stored["side"] = side
+                pauses[side] = stored
+            resume_name = state.get("resume_side")
+            loaded[controller_id] = {
+                "pauses": pauses,
+                "last_error": state.get("last_error"),
+                "last_skip_reason": state.get("last_skip_reason"),
+                "resume_side": None if resume_name is None else TradeType[resume_name],
+                "resume_owner": state.get("resume_owner"),
+            }
+        cls._states = loaded
 
     @classmethod
     def now(cls) -> float:

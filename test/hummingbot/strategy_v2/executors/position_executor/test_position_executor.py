@@ -1030,3 +1030,43 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         self.strategy.buy.assert_called_once()
         self.assertIsNotNone(executor._open_order)
         OrderBudgetGuard.reset()
+
+    async def test_position_hold_keeps_open_orders_for_reload(self):
+        executor = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        executor._strategy._is_stop_triggered = True
+        executor._open_order = TrackedOrder("OID-ENTRY")
+        executor._take_profit_limit_order = TrackedOrder("OID-TP")
+        executor.close_type = CloseType.POSITION_HOLD
+        executor._status = RunnableStatus.SHUTTING_DOWN
+        executor.cancel_open_order = MagicMock()
+        executor.cancel_take_profit = MagicMock()
+        await executor.control_shutdown_process()
+        executor.cancel_open_order.assert_not_called()
+        executor.cancel_take_profit.assert_not_called()
+        info = executor.get_custom_info()
+        self.assertTrue(info["kept_open_orders"])
+        self.assertEqual(info["open_order_id"], "OID-ENTRY")
+        self.assertEqual(info["take_profit_order_id"], "OID-TP")
+        self.assertEqual(executor.status, RunnableStatus.TERMINATED)
+
+        restarted = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        restarted.place_open_order = MagicMock()
+        restarted.restore_tracked_orders(open_order_id="OID-ENTRY", take_profit_order_id="OID-TP")
+        restarted.control_open_order()
+        restarted.place_open_order.assert_not_called()
+        self.assertEqual(restarted._open_order.order_id, "OID-ENTRY")
+        self.assertEqual(restarted._take_profit_limit_order.order_id, "OID-TP")
+
+    async def test_in_bot_position_hold_still_cancels_the_resting_order(self):
+        executor = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        executor._strategy._is_stop_triggered = False
+        executor._open_order = TrackedOrder("OID-ENTRY")
+        open_order = MagicMock()
+        open_order.is_open = True
+        open_order.is_done = False
+        executor._open_order.order = open_order
+        executor.close_type = CloseType.POSITION_HOLD
+        executor._status = RunnableStatus.SHUTTING_DOWN
+        executor.cancel_open_order = MagicMock()
+        await executor.control_shutdown_process()
+        executor.cancel_open_order.assert_called_once()

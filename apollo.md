@@ -54,6 +54,10 @@ tp_order_middle_closed_side_distance_tolerance_pct: '0.0005'
 
 With these values, a normal open take-profit blocks 0.1% on both sides. The lowest sell take-profit blocks 0.05% below it and 0.1% above it. The highest buy take-profit blocks 0.05% above it and 0.1% below it.
 
+## Stop and start
+
+`hbot stop` leaves a position executor's entry and take-profit on the exchange. Their order ids, executor config, and budget pause are saved. The next start reloads that executor and tracks the same orders instead of placing a second set. A take-profit that filled or was cancelled while the bot was down is not quoted again. A refresh while the bot is running still cancels the resting order it is replacing.
+
 ## Order size and budget
 
 ### `min_order_amount_quote`

@@ -6,6 +6,7 @@ from typing import Dict, List, Optional, Union
 
 from hummingbot.connector.connector_base import ConnectorBase
 from hummingbot.core.data_type.common import OrderType, PositionAction, PositionMode, PriceType, TradeType
+from hummingbot.core.data_type.in_flight_order import OrderState
 from hummingbot.core.data_type.order_candidate import OrderCandidate, PerpetualOrderCandidate
 from hummingbot.core.event.events import (
     BuyOrderCompletedEvent,
@@ -316,6 +317,7 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         if self.status == RunnableStatus.RUNNING:
+            self._refresh_tracked_orders()
             self.control_open_order()
             self.control_barriers()
         elif self.status == RunnableStatus.SHUTTING_DOWN:
@@ -339,6 +341,13 @@ class PositionExecutor(ExecutorBase):
         :return: None
         """
         self.close_timestamp = self._strategy.current_timestamp
+        # A bot stop keeps the live orders. An in-bot position hold, such as a refresh,
+        # still cancels the resting order and keeps only the filled position.
+        stopping = getattr(self._strategy, "_is_stop_triggered", False)
+        if self.close_type == CloseType.POSITION_HOLD and stopping is True:
+            self._mark_kept_open_orders()
+            self.stop()
+            return
         if self.all_orders_completed():
             if self.close_type == CloseType.POSITION_HOLD:
                 if self._open_order and self._open_order.is_filled:
@@ -600,6 +609,95 @@ class PositionExecutor(ExecutorBase):
         self.close_timestamp = self._strategy.current_timestamp
         self._status = RunnableStatus.SHUTTING_DOWN
 
+    def _mark_kept_open_orders(self):
+        """Remember the live order ids so a later start can reload them.
+
+        Returns:
+            ``None``. The ids are exposed through ``get_custom_info``.
+        """
+        self._remember_kept_orders = True
+        self._kept_open_order_ids = {
+            "open_order_id": self._open_order.order_id if self._open_order else None,
+            "take_profit_order_id": (
+                self._take_profit_limit_order.order_id if self._take_profit_limit_order else None
+            ),
+            "close_order_id": self._close_order.order_id if self._close_order else None,
+        }
+
+    def restore_tracked_orders(self, open_order_id=None, take_profit_order_id=None, close_order_id=None):
+        """Attach previously kept exchange orders instead of placing new ones.
+
+        Args:
+            open_order_id: Entry order id saved at shutdown.
+            take_profit_order_id: Take-profit order id saved at shutdown.
+            close_order_id: Close order id saved at shutdown.
+
+        Returns:
+            ``None``.
+        """
+        if open_order_id:
+            self._open_order = TrackedOrder(open_order_id)
+        if take_profit_order_id:
+            self._take_profit_limit_order = TrackedOrder(take_profit_order_id)
+        if close_order_id:
+            self._close_order = TrackedOrder(close_order_id)
+        self._refresh_tracked_orders()
+
+    def _refresh_tracked_orders(self):
+        """Fill tracked order objects from the connector when it has reloaded them.
+
+        Returns:
+            ``None``.
+        """
+        for tracked in (self._open_order, self._close_order, self._take_profit_limit_order):
+            if tracked is None or not tracked.order_id or tracked.order is not None:
+                continue
+            try:
+                self.update_tracked_orders_with_order_id(tracked.order_id)
+            except Exception:
+                continue
+        self._adopt_restored_order_state()
+
+    def _adopt_restored_order_state(self):
+        """Apply an exchange order that was reloaded after a restart.
+
+        A filled take-profit is not quoted again. A cancelled take-profit is not
+        replaced. A cancelled entry that never filled is dropped so this executor
+        can place one new entry. An order that is not on the connector yet is left
+        tracked, so a second order is not sent while its state is unknown.
+
+        Returns:
+            ``None``.
+        """
+        take_profit = self._take_profit_limit_order
+        if take_profit is not None and take_profit.order is not None:
+            state = take_profit.order.current_state
+            if take_profit.order.is_filled or state == OrderState.FILLED:
+                self._close_order = take_profit
+                self._take_profit_limit_order = None
+                self.close_type = CloseType.TAKE_PROFIT
+                self._status = RunnableStatus.SHUTTING_DOWN
+                return
+            if state in (OrderState.CANCELED, OrderState.FAILED):
+                self._take_profit_limit_order = None
+                self.close_type = CloseType.POSITION_HOLD
+                self._status = RunnableStatus.SHUTTING_DOWN
+                return
+        entry = self._open_order
+        if entry is not None and entry.order is not None and not entry.is_filled:
+            if entry.order.current_state in (OrderState.CANCELED, OrderState.FAILED):
+                self._open_order = None
+
+    def force_stop_with_position_hold(self):
+        """Stop without cancelling live orders, and keep their ids for the next start.
+
+        Returns:
+            ``None``.
+        """
+        self._mark_kept_open_orders()
+        self.close_type = CloseType.POSITION_HOLD
+        self.stop()
+
     def cancel_open_orders(self):
         """
         This method is responsible for canceling the open orders.
@@ -856,6 +954,9 @@ class PositionExecutor(ExecutorBase):
         }
         info.update(OrderBudgetGuard.snapshot(self.config.controller_id, time.time()))
         info["min_order_amount_quote"] = str(self.config.min_order_amount_quote)
+        if getattr(self, "_remember_kept_orders", False):
+            info["kept_open_orders"] = True
+            info.update(getattr(self, "_kept_open_order_ids", {}))
         return info
 
     def to_format_status(self, scale=1.0):
