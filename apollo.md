@@ -91,4 +91,15 @@ If the balance check reports a shortage and a later check shows the account can 
 ```yaml
 min_order_amount_quote: '10'
 no_budget_retry_seconds: 300
+no_budget_tp_cancel_distance_pct: '0.05'
 ```
+
+### `no_budget_tp_cancel_distance_pct`
+
+| | |
+|---|---|
+| Default | `0` |
+| Range | `0` inclusive to `1` exclusive |
+| Live update | yes |
+
+When an entry side has no budget, cancel one open take-profit on that same order side if it is farther than this fraction from the mid price. A buy that cannot be funded can cancel the farthest buy take-profit. A sell that cannot be funded can cancel the farthest sell take-profit. The filled position is kept and that take-profit is not replaced. `0` disables the cancel. Only one take-profit is cancelled for each budget pause.

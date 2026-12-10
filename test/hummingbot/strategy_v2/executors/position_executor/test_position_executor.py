@@ -1070,3 +1070,26 @@ class TestPositionExecutor(IsolatedAsyncioWrapperTestCase):
         executor.cancel_open_order = MagicMock()
         await executor.control_shutdown_process()
         executor.cancel_open_order.assert_called_once()
+
+    async def test_no_budget_take_profit_cancel_does_not_cancel_the_entry(self):
+        executor = self.get_position_executor_running_from_config(self.get_position_config_market_long())
+        executor._strategy._is_stop_triggered = False
+        entry = MagicMock()
+        entry.is_open = True
+        entry.is_done = False
+        entry.is_filled = True
+        executor._open_order = TrackedOrder("OID-ENTRY")
+        executor._open_order.order = entry
+        take_profit = MagicMock()
+        take_profit.is_open = True
+        executor._take_profit_limit_order = TrackedOrder("OID-TP")
+        executor._take_profit_limit_order.order = take_profit
+        executor.cancel_take_profit = MagicMock()
+        executor.cancel_open_order = MagicMock()
+
+        self.assertTrue(executor.cancel_take_profit_for_no_budget())
+        await executor.control_shutdown_process()
+        executor.cancel_take_profit.assert_called_once()
+        executor.cancel_open_order.assert_not_called()
+        self.assertEqual(executor.close_type, CloseType.POSITION_HOLD)
+        self.assertEqual(executor.status, RunnableStatus.TERMINATED)

@@ -2,6 +2,7 @@ import asyncio
 import tempfile
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,6 +10,7 @@ from controllers.generic.pmm_mister_apollo import PMMisterApollo, PMMisterApollo
 from hummingbot.core.data_type.common import TradeType
 from hummingbot.data_feed.market_data_provider import MarketDataProvider
 from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
+from hummingbot.strategy_v2.models.executor_actions import CancelTakeProfitAction
 
 
 class TestPMMisterApolloOrderBudget(TestCase):
@@ -104,6 +106,44 @@ class TestPMMisterApolloOrderBudget(TestCase):
         OrderBudgetGuard.load(path)
         self.assertTrue(OrderBudgetGuard.is_paused("apollo-test", 100, side=TradeType.BUY))
         path.unlink(missing_ok=True)
+
+    def _add_tp(self, controller, executor_id, entry_side, price):
+        controller.executors_info.append(SimpleNamespace(
+            id=executor_id,
+            config=SimpleNamespace(side=entry_side),
+            is_active=True,
+            is_trading=True,
+            custom_info={
+                "take_profit_order_open": True,
+                "take_profit_order_price": str(price),
+                "no_budget_tp_cancel_requested": False,
+            },
+        ))
+
+    def test_no_budget_cancels_the_farthest_same_side_take_profit(self):
+        controller = self._make_controller(no_budget_tp_cancel_distance_pct=Decimal("0.05"))
+        controller.market_data_provider.get_price_by_type.return_value = Decimal("100")
+        OrderBudgetGuard.note_no_budget(
+            "apollo-test", 100, 300, "buy budget", side=TradeType.BUY,
+        )
+        self._add_tp(controller, "near-buy-tp", TradeType.SELL, Decimal("90"))
+        self._add_tp(controller, "far-buy-tp", TradeType.SELL, Decimal("80"))
+        self._add_tp(controller, "sell-tp", TradeType.BUY, Decimal("130"))
+
+        action = controller.get_no_budget_tp_cancel_action()
+
+        self.assertIsInstance(action, CancelTakeProfitAction)
+        self.assertEqual(action.executor_id, "far-buy-tp")
+        self.assertIsNone(controller.get_no_budget_tp_cancel_action())
+
+    def test_take_profit_inside_the_cancel_distance_is_kept(self):
+        controller = self._make_controller(no_budget_tp_cancel_distance_pct=Decimal("0.05"))
+        controller.market_data_provider.get_price_by_type.return_value = Decimal("100")
+        OrderBudgetGuard.note_no_budget(
+            "apollo-test", 100, 300, "buy budget", side=TradeType.BUY,
+        )
+        self._add_tp(controller, "close-buy-tp", TradeType.SELL, Decimal("96"))
+        self.assertIsNone(controller.get_no_budget_tp_cancel_action())
 
     def test_unusable_notional_does_not_raise(self):
         allowed, reason = OrderBudgetGuard.check_minimum("apollo-test", Decimal("1"), None, Decimal("0"))

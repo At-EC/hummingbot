@@ -24,6 +24,7 @@ from hummingbot.strategy_v2.executors.twap_executor.twap_executor import TWAPExe
 from hummingbot.strategy_v2.executors.xemm_executor.xemm_executor import XEMMExecutor
 from hummingbot.strategy_v2.models.base import RunnableStatus
 from hummingbot.strategy_v2.models.executor_actions import (
+    CancelTakeProfitAction,
     CreateExecutorAction,
     ExecutorAction,
     StopExecutorAction,
@@ -605,6 +606,8 @@ class ExecutorOrchestrator:
             self.stop_executor(action)
         elif isinstance(action, StoreExecutorAction):
             self.store_executor(action)
+        elif isinstance(action, CancelTakeProfitAction):
+            self.cancel_take_profit(action)
 
     def execute_actions(self, actions: List[ExecutorAction]):
         """
@@ -654,6 +657,26 @@ class ExecutorOrchestrator:
             self.logger().error(f"Executor ID {executor_id} not found for controller {controller_id}.")
             return
         executor.early_stop(action.keep_position)
+
+    def cancel_take_profit(self, action: CancelTakeProfitAction):
+        """Cancel the farthest take-profit chosen for a budget shortage.
+
+        Args:
+            action: The executor whose open take-profit should be cancelled.
+
+        Returns:
+            ``None``. The filled position is kept and no replacement take-profit is sent.
+        """
+        executor = next(
+            (item for item in self.active_executors.get(action.controller_id, [])
+             if item.config.id == action.executor_id),
+            None)
+        if executor is None or not hasattr(executor, "cancel_take_profit_for_no_budget"):
+            self.logger().error(
+                f"Executor ID {action.executor_id} cannot cancel a take-profit for {action.controller_id}."
+            )
+            return
+        executor.cancel_take_profit_for_no_budget()
 
     def _update_positions_from_done_executors(self):
         """

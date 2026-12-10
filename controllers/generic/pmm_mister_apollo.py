@@ -20,7 +20,12 @@ from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard
 from hummingbot.strategy_v2.executors.data_types import ConnectorPair
 from hummingbot.strategy_v2.executors.order_executor.data_types import ExecutionStrategy, OrderExecutorConfig
 from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig, TripleBarrierConfig
-from hummingbot.strategy_v2.models.executor_actions import CreateExecutorAction, ExecutorAction, StopExecutorAction
+from hummingbot.strategy_v2.models.executor_actions import (
+    CancelTakeProfitAction,
+    CreateExecutorAction,
+    ExecutorAction,
+    StopExecutorAction,
+)
 from hummingbot.strategy_v2.utils.common import parse_comma_separated_list, parse_enum_value
 
 
@@ -81,6 +86,11 @@ class PMMisterApolloConfig(ControllerConfigBase):
     # A fill on the paused side clears the wait immediately.
     no_budget_retry_seconds: int = Field(
         default=300, ge=1, json_schema_extra={"is_updatable": True}
+    )
+    # When an entry side has no budget, cancel one open take-profit on that same order
+    # side if it is farther than this fraction from the mid price. 0 disables the cancel.
+    no_budget_tp_cancel_distance_pct: Decimal = Field(
+        default=Decimal("0"), ge=0, lt=1, json_schema_extra={"is_updatable": True}
     )
     open_order_type: Optional[OrderType] = Field(default=OrderType.LIMIT_MAKER, json_schema_extra={"is_updatable": True})
     max_active_executors_by_level: Optional[int] = Field(default=4, json_schema_extra={"is_updatable": True})
@@ -190,6 +200,7 @@ class PMMisterApolloConfig(ControllerConfigBase):
     @field_validator(
         "tp_order_distance_tolerance_pct",
         "tp_order_middle_closed_side_distance_tolerance_pct",
+        "no_budget_tp_cancel_distance_pct",
         mode="before",
     )
     @classmethod
@@ -381,6 +392,77 @@ class PMMisterApollo(ControllerBase):
 
     # ── Executor actions (called by framework) ────────────────────────────
 
+    def get_no_budget_tp_cancel_action(self) -> Optional[CancelTakeProfitAction]:
+        """Cancel the farthest open take-profit on a side that cannot fund an entry.
+
+        The take-profit order side must be the side that is paused for budget. A buy
+        entry that cannot be funded can cancel the farthest buy take-profit. A sell
+        entry can cancel the farthest sell take-profit. The distance from the mid
+        price must be greater than ``no_budget_tp_cancel_distance_pct``. Only one
+        cancel is sent for each budget pause.
+
+        Returns:
+            A ``CancelTakeProfitAction`` for that executor, or ``None`` when the setting
+            is ``0``, no side is short of budget, or every open take-profit is closer
+            than the setting.
+        """
+        tolerance = self.config.no_budget_tp_cancel_distance_pct
+        if tolerance <= 0:
+            return None
+        try:
+            current_price = Decimal(str(self.market_data_provider.get_price_by_type(
+                self.config.connector_name, self.config.trading_pair, PriceType.MidPrice,
+            )))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+        if not current_price.is_finite() or current_price <= 0:
+            return None
+        now = self.market_data_provider.time()
+        last_cancels = getattr(self, "_no_budget_last_cancel_pause_by_side", {})
+        candidates = []
+        for executor in self.executors_info:
+            if not getattr(executor, "is_active", False) or not getattr(executor, "is_trading", False):
+                continue
+            info = getattr(executor, "custom_info", None)
+            if not isinstance(info, dict) or not info.get("take_profit_order_open", False):
+                continue
+            if info.get("no_budget_tp_cancel_requested", False):
+                continue
+            entry_side = self._as_trade_type(getattr(getattr(executor, "config", None), "side", None))
+            try:
+                tp_price = Decimal(str(info.get("take_profit_order_price")))
+                if entry_side == TradeType.SELL:
+                    tp_side = TradeType.BUY
+                    distance = (current_price - tp_price) / current_price
+                elif entry_side == TradeType.BUY:
+                    tp_side = TradeType.SELL
+                    distance = (tp_price - current_price) / current_price
+                else:
+                    continue
+                if not tp_price.is_finite() or tp_price <= 0 or not distance.is_finite() or distance <= tolerance:
+                    continue
+            except (InvalidOperation, TypeError, ValueError):
+                continue
+            budget = OrderBudgetGuard.snapshot(self.config.id, now, side=tp_side)
+            if not budget["no_budget_paused"]:
+                continue
+            pause_key = budget.get("no_budget_side")
+            pause_at = budget.get("no_budget_paused_at")
+            if last_cancels.get(pause_key) == pause_at:
+                continue
+            candidates.append((distance, executor.id, tp_side, pause_key, pause_at))
+        if not candidates:
+            return None
+        _distance, executor_id, tp_side, pause_key, pause_at = max(
+            candidates, key=lambda item: (item[0], item[1])
+        )
+        last_cancels[pause_key] = pause_at
+        self._no_budget_last_cancel_pause_by_side = last_cancels
+        self.logger().info(
+            f"Cancel distant take-profit for no budget: executor={executor_id} side={tp_side.name}"
+        )
+        return CancelTakeProfitAction(controller_id=self.config.id, executor_id=executor_id)
+
     def determine_executor_actions(self) -> List[ExecutorAction]:
         # Guard: verify position mode matches config before operating
         if not self._verify_position_mode():
@@ -402,6 +484,9 @@ class PMMisterApollo(ControllerBase):
 
         actions.extend(self.create_actions_proposal())
         actions.extend(self.stop_actions_proposal())
+        cancel_action = self.get_no_budget_tp_cancel_action()
+        if cancel_action is not None:
+            actions.append(cancel_action)
         return actions
 
     # ── Global TP/SL ──────────────────────────────────────────────────────

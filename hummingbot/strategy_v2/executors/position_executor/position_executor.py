@@ -348,6 +348,15 @@ class PositionExecutor(ExecutorBase):
             self._mark_kept_open_orders()
             self.stop()
             return
+        # A distant take-profit was cancelled to free budget. Do not also cancel the entry.
+        if (self.close_type == CloseType.POSITION_HOLD
+                and getattr(self, "_no_budget_tp_cancel_requested", False) is True):
+            try:
+                self._held_position_orders = self._collect_held_position_orders()
+            except Exception:
+                pass
+            self.stop()
+            return
         if self.all_orders_completed():
             if self.close_type == CloseType.POSITION_HOLD:
                 if self._open_order and self._open_order.is_filled:
@@ -776,6 +785,26 @@ class PositionExecutor(ExecutorBase):
         self._take_profit_limit_order = TrackedOrder(order_id=order_id)
         self.logger().debug(f"Executor ID: {self.config.id} - Placing take profit order {order_id}")
 
+    def cancel_take_profit_for_no_budget(self) -> bool:
+        """Cancel this open take-profit so its budget can fund an entry.
+
+        Returns:
+            ``True`` when the take-profit was cancelled. ``False`` when there is no open
+            take-profit to cancel. The filled position is kept and no new take-profit is sent.
+        """
+        if (self.status != RunnableStatus.RUNNING
+                or self._take_profit_limit_order is None
+                or not self._take_profit_limit_order.is_open):
+            return False
+        order_id = self._take_profit_limit_order.order_id
+        self.cancel_take_profit()
+        self._no_budget_tp_cancel_requested = True
+        self.early_stop(keep_position=True)
+        self.logger().info(
+            f"Cancelled distant take-profit {order_id} to release budget. No replacement was placed."
+        )
+        return True
+
     def renew_take_profit_order(self):
         """
         This method is responsible for renewing the take profit order.
@@ -954,6 +983,7 @@ class PositionExecutor(ExecutorBase):
         }
         info.update(OrderBudgetGuard.snapshot(self.config.controller_id, time.time()))
         info["min_order_amount_quote"] = str(self.config.min_order_amount_quote)
+        info["no_budget_tp_cancel_requested"] = getattr(self, "_no_budget_tp_cancel_requested", False)
         if getattr(self, "_remember_kept_orders", False):
             info["kept_open_orders"] = True
             info.update(getattr(self, "_kept_open_order_ids", {}))
