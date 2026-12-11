@@ -66,6 +66,14 @@ class PMMisterApolloConfig(ControllerConfigBase):
     # LONG: buys accumulate, sells reduce. SHORT: sells accumulate, buys reduce.
     position_side: TradeType = Field(default="BUY")
     take_profit: Optional[Decimal] = Field(default=Decimal("0.0001"), gt=0, json_schema_extra={"is_updatable": True})
+    # Fraction of take_profit for each buy spread, in the same order. 1 keeps the full distance.
+    buy_take_profit_pct: Union[List[Decimal], None] = Field(
+        default=None, validate_default=True, json_schema_extra={"is_updatable": True}
+    )
+    # Fraction of take_profit for each sell spread, in the same order. 1 keeps the full distance.
+    sell_take_profit_pct: Union[List[Decimal], None] = Field(
+        default=None, validate_default=True, json_schema_extra={"is_updatable": True}
+    )
     take_profit_order_type: Optional[OrderType] = Field(default=OrderType.LIMIT_MAKER, json_schema_extra={"is_updatable": True})
     # Skip a new level when its expected take-profit is within this relative distance of an
     # existing open take-profit on the same side. 0 disables this gap.
@@ -137,6 +145,45 @@ class PMMisterApolloConfig(ControllerConfigBase):
     @classmethod
     def parse_spreads(cls, v):
         return parse_comma_separated_list(v)
+
+    @field_validator('buy_take_profit_pct', 'sell_take_profit_pct', mode="before")
+    @classmethod
+    def parse_take_profit_pct(cls, v, validation_info: ValidationInfo):
+        field_name = validation_info.field_name
+        spread_field = "buy_spreads" if field_name.startswith("buy_") else "sell_spreads"
+        spreads = validation_info.data[spread_field]
+        if isinstance(spreads, str):
+            spreads = parse_comma_separated_list(spreads)
+        if v is None or v == "":
+            return [Decimal("1") for _ in spreads]
+        parsed = parse_comma_separated_list(v)
+        if not isinstance(parsed, list) or len(parsed) != len(spreads):
+            parsed_len = len(parsed) if isinstance(parsed, list) else "not a list"
+            raise ValueError(
+                f"The number of {field_name} ({parsed_len}) must match the number of {spread_field} ({len(spreads)})."
+            )
+        base = validation_info.data.get("take_profit")
+        try:
+            base_distance = None if base is None else Decimal(str(base))
+        except Exception:
+            base_distance = None
+        values = []
+        for item in parsed:
+            try:
+                number = Decimal(str(item))
+            except Exception:
+                raise ValueError(f"{field_name} value {item!r} is not a number.")
+            if not number.is_finite() or number <= 0:
+                raise ValueError(f"{field_name} values must be greater than 0.")
+            # A sell take-profit is entry * (1 - distance). A distance of 1 or more
+            # rests that order at or below zero.
+            if field_name.startswith("sell_") and base_distance is not None and base_distance * number >= 1:
+                raise ValueError(
+                    f"{field_name} value {number} makes the take-profit distance {base_distance * number}, "
+                    "which would place a sell take-profit at or below zero."
+                )
+            values.append(number)
+        return values
 
     @field_validator('buy_amounts_pct', 'sell_amounts_pct', mode="before")
     @classmethod
@@ -252,6 +299,45 @@ class PMMisterApolloConfig(ControllerConfigBase):
             take_profit_order_type=take_profit_order_type,
             stop_loss_order_type=OrderType.MARKET,
             time_limit_order_type=OrderType.MARKET
+        )
+
+    def get_level_take_profit(self, trade_type: TradeType, level: int) -> Optional[Decimal]:
+        """Scale the shared take-profit for one entry level.
+
+        Args:
+            trade_type: Entry side. Buy reads ``buy_take_profit_pct``. Sell reads ``sell_take_profit_pct``.
+            level: Zero-based index into that side's spread list.
+
+        Returns:
+            ``take_profit`` multiplied by that level's fraction. ``None`` when ``take_profit`` is unset.
+            A missing, non-numeric, or non-positive fraction uses ``1``, so the distance stays ``take_profit``.
+        """
+        if self.take_profit is None:
+            return None
+        fractions = self.buy_take_profit_pct if trade_type == TradeType.BUY else self.sell_take_profit_pct
+        if not fractions or level < 0 or level >= len(fractions):
+            scale = Decimal("1")
+        else:
+            try:
+                scale = Decimal(str(fractions[level]))
+            except Exception:
+                scale = Decimal("1")
+        if not scale.is_finite() or scale <= 0:
+            scale = Decimal("1")
+        return self.take_profit * scale
+
+    def get_triple_barrier_config(self, trade_type: TradeType, level: int) -> TripleBarrierConfig:
+        """Build the barrier for one entry level.
+
+        Args:
+            trade_type: Entry side whose take-profit fraction applies.
+            level: Zero-based index into that side's spread list.
+
+        Returns:
+            The shared barrier with ``take_profit`` replaced by this level's scaled distance.
+        """
+        return self.triple_barrier_config.model_copy(
+            update={"take_profit": self.get_level_take_profit(trade_type, level)}
         )
 
     def get_cooldown_time(self, trade_type: TradeType) -> int:
@@ -718,6 +804,57 @@ class PMMisterApollo(ControllerBase):
 
     # ── Single-pass executor analysis ─────────────────────────────────────
 
+    def _assign_reloaded_order_levels(self, reference_price: Decimal):
+        """Attach a saved open order to the nearest free level on its side.
+
+        Args:
+            reference_price: Current mid price used to price each configured level.
+
+        Returns:
+            ``None``. The assignment is remembered for later ticks. A level that
+            already has one of these orders is not given a second grid order.
+        """
+        if not hasattr(self, "_reloaded_level_ids"):
+            self._reloaded_level_ids = {}
+        occupied = set()
+        for executor in self.executors_info:
+            level_id = executor.custom_info.get("level_id") or self._reloaded_level_ids.get(executor.id)
+            if level_id:
+                executor.custom_info["level_id"] = level_id
+                occupied.add(level_id)
+        level_ids = [f"buy_{i}" for i in range(len(self.config.buy_spreads))]
+        level_ids.extend(f"sell_{i}" for i in range(len(self.config.sell_spreads)))
+        for executor in self.executors_info:
+            if executor.custom_info.get("level_id"):
+                continue
+            if not executor.is_active or executor.is_trading:
+                continue
+            if not (executor.custom_info.get("order_ids") or []):
+                continue
+            price = getattr(executor.config, "entry_price", None)
+            side = getattr(executor.config, "side", None)
+            if price is None or side is None or not hasattr(side, "name"):
+                continue
+            side_name = side.name.lower()
+            best_level = None
+            best_distance = None
+            order_price = Decimal(str(price))
+            for level_id in level_ids:
+                if level_id in occupied or not level_id.startswith(side_name):
+                    continue
+                theoretical = self.calculate_theoretical_price(level_id, reference_price)
+                if theoretical <= 0:
+                    continue
+                distance = abs(order_price - theoretical) / theoretical
+                if best_distance is None or distance < best_distance:
+                    best_level = level_id
+                    best_distance = distance
+            if best_level is None:
+                continue
+            executor.custom_info["level_id"] = best_level
+            self._reloaded_level_ids[executor.id] = best_level
+            occupied.add(best_level)
+
     def _compute_executor_analysis(self):
         """Analyse every executor and level once per tick. Results are stored
         in self.processed_data and consumed by create/stop proposals and status display."""
@@ -725,6 +862,7 @@ class PMMisterApollo(ControllerBase):
         reference_price = Decimal(str(self.processed_data.get("reference_price", 0)))
         if reference_price <= 0:
             return
+        self._assign_reloaded_order_levels(reference_price)
 
         # -- 1. Group executors by level_id in a single pass -----------------
         executors_by_level: Dict[str, list] = defaultdict(list)
@@ -1368,8 +1506,10 @@ class PMMisterApollo(ControllerBase):
     def _is_expected_tp_distance_conflict(self, level_id: str, price: Decimal) -> bool:
         """Report whether this entry's expected limit take-profit is too close to an open one.
 
-        A buy level expects a sell take-profit at ``price * (1 + take_profit)``.
-        A sell level expects a buy take-profit at ``price * (1 - take_profit)``.
+        A buy level expects a sell take-profit at ``price * (1 + level_take_profit)``.
+        A sell level expects a buy take-profit at ``price * (1 - level_take_profit)``.
+        ``level_take_profit`` is ``take_profit`` times that level's ``buy_take_profit_pct`` or
+        ``sell_take_profit_pct``.
         Only that close side is compared, so an opposite-side take-profit does not conflict.
         The lowest open sell take-profit and the highest open buy take-profit use
         ``tp_order_middle_closed_side_distance_tolerance_pct`` on the side facing the middle
@@ -1387,20 +1527,26 @@ class PMMisterApollo(ControllerBase):
             limit, ``level_id`` is neither buy nor sell, the expected price is not positive,
             or the expected price is far enough.
         """
-        take_profit = self.config.take_profit
         order_type = self.config.take_profit_order_type
-        if not take_profit or not getattr(order_type, "is_limit_type", lambda: False)():
+        if not getattr(order_type, "is_limit_type", lambda: False)():
             return False
         if not price.is_finite() or price <= 0:
             return False
         if level_id.startswith("buy"):
+            trade_type = TradeType.BUY
             tp_side = TradeType.SELL
-            expected_tp_price = price * (1 + take_profit)
         elif level_id.startswith("sell"):
+            trade_type = TradeType.SELL
             tp_side = TradeType.BUY
-            expected_tp_price = price * (1 - take_profit)
         else:
             return False
+        take_profit = self.config.get_level_take_profit(trade_type, self.get_level_from_level_id(level_id))
+        if not take_profit:
+            return False
+        if trade_type == TradeType.BUY:
+            expected_tp_price = price * (1 + take_profit)
+        else:
+            expected_tp_price = price * (1 - take_profit)
         if order_type == OrderType.LIMIT_MAKER:
             # Match PositionExecutor.take_profit_price: a maker order is pushed to the touch.
             touch = self._positive_quote(PriceType.BestAsk if tp_side == TradeType.SELL else PriceType.BestBid)
@@ -1478,6 +1624,33 @@ class PMMisterApollo(ControllerBase):
             return None
         return quoted
 
+    def _level_take_profit_can_be_placed(self, trade_type: TradeType, level: int) -> bool:
+        """Report whether this level's scaled take-profit can rest on the book.
+
+        Args:
+            trade_type: Entry side. A sell entry's take-profit is a buy below the entry.
+            level: Zero-based index into that side's spread list.
+
+        Returns:
+            ``True`` when take-profit is unset, or the scaled distance is a positive finite
+            number below 1 for a sell entry. ``False`` when the distance is not finite,
+            is not positive, or a sell entry would rest its take-profit at or below zero.
+        """
+        distance = self.config.get_level_take_profit(trade_type, level)
+        if distance is None:
+            return True
+        if not distance.is_finite() or distance <= 0:
+            return False
+        if trade_type == TradeType.SELL and distance >= 1:
+            reason = (
+                f"Skipping {trade_type.name.lower()}_{level}: take-profit distance {distance} "
+                "would place the order at or below zero."
+            )
+            if OrderBudgetGuard.should_log(self.config.id, reason, self.market_data_provider.time()):
+                self.logger().warning(reason)
+            return False
+        return True
+
     def get_executor_config(self, level_id: str, price: Decimal, amount: Decimal):
         """Build the position executor for one level, or skip the level on a take-profit clash.
 
@@ -1493,11 +1666,18 @@ class PMMisterApollo(ControllerBase):
             ``tp_order_middle_closed_side_distance_tolerance_pct`` is above 0, it replaces
             that gap on the middle-facing side of the lowest buy-entry take-profit and the
             highest sell-entry take-profit. ``None`` is also returned when this side is in a
-            budget pause or ``abs(amount * price)`` is below ``min_order_amount_quote``.
+            budget pause, ``abs(amount * price)`` is below ``min_order_amount_quote``,
+            or the level's scaled take-profit cannot be placed. A sell distance of
+            1 or more is one of those cases, because the take-profit price would be
+            at or below zero. The distance is ``take_profit`` times that level's
+            ``buy_take_profit_pct`` or ``sell_take_profit_pct``.
             Callers skip ``None`` and keep the other levels.
         """
         now = self.market_data_provider.time()
         trade_type = self.get_trade_type_from_level_id(level_id)
+        level = self.get_level_from_level_id(level_id)
+        if not self._level_take_profit_can_be_placed(trade_type, level):
+            return None
         if OrderBudgetGuard.resume_blocks(self.config.id, trade_type):
             return None
         if OrderBudgetGuard.is_paused(self.config.id, now, side=trade_type):
@@ -1527,7 +1707,7 @@ class PMMisterApollo(ControllerBase):
             trading_pair=self.config.trading_pair,
             entry_price=price,
             amount=amount,
-            triple_barrier_config=self.config.triple_barrier_config,
+            triple_barrier_config=self.config.get_triple_barrier_config(trade_type, level),
             leverage=self.config.leverage,
             side=trade_type,
             controller_id=self.config.id,

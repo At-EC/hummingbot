@@ -27,16 +27,21 @@ class StopCommand:
             import appnope
             appnope.nap()
 
-        # Handle script strategy specific cleanup first
+        # Handle script strategy specific cleanup first. A V2 stop keeps the
+        # position orders the executors chose to leave on the exchange.
+        keep_exchange_orders = False
         if self.trading_core.strategy and isinstance(self.trading_core.strategy, StrategyV2Base):
             await self.trading_core.strategy.on_stop()
+            keep_exchange_orders = getattr(self.trading_core.strategy, "_keep_exchange_orders", False) is True
 
         # Stop strategy if running
         if self.trading_core._strategy_running:
             await self.trading_core.stop_strategy()
 
-        # Cancel outstanding orders
-        if not skip_order_cancellation:
+        # Cancel outstanding orders. Skip this after a V2 stop: that path already
+        # cancelled the orders it intended to close, and a second cancel removes
+        # the entry and take-profit that were kept for the next start.
+        if not skip_order_cancellation and not keep_exchange_orders:
             await self.trading_core.cancel_outstanding_orders()
 
         # Remove all connectors

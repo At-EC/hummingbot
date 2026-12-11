@@ -95,7 +95,7 @@ async def _serve(hb: HummingbotApplication, name: str) -> None:
     try:
         await stop_event.wait()
     finally:
-        logging.getLogger().info("Stop requested — winding down strategy and cancelling orders.")
+        logging.getLogger().info("Stop requested — winding down strategy. Open position orders stay on the exchange.")
         try:
             await hb.stop_loop()
         except Exception:

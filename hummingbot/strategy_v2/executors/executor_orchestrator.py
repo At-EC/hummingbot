@@ -529,9 +529,12 @@ class ExecutorOrchestrator:
         try:
             recorder = MarketsRecorder.get_instance()
         except Exception:
-            self.logger().warning("Kept orders were not reloaded because the market recorder is not available.")
-            return
+            self.logger().warning("Kept orders were not reloaded from the database because the market recorder is not available.")
+            recorder = None
         from hummingbot.strategy_v2.executors.position_executor.data_types import PositionExecutorConfig
+        if recorder is None:
+            self._restore_apollo_kept_order_file()
+            return
         for controller_id in list(self.strategy.controllers.keys()):
             try:
                 stored = recorder.get_executors_by_controller(controller_id)
@@ -570,7 +573,130 @@ class ExecutorOrchestrator:
                 )
                 executor.start()
                 self.active_executors.setdefault(controller_id, []).append(executor)
+                existing.add(info.id)
                 self.logger().info(f"Reloaded kept orders for executor {info.id}.")
+        self._restore_apollo_kept_order_file()
+
+    def _restore_apollo_kept_order_file(self):
+        """Reload open orders captured before an image upgrade replaced the container.
+
+        Returns:
+            ``None``. Each saved open order is tracked and is not placed again.
+        """
+        import json
+        from pathlib import Path
+
+        path = Path(self._apollo_kept_order_path())
+        if not path.is_file():
+            return
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            orders = payload.get("orders") or []
+        except (OSError, json.JSONDecodeError):
+            self.logger().exception(f"Could not read kept orders from {path}.")
+            return
+        tracked = set()
+        for executors in self.active_executors.values():
+            for executor in executors:
+                for attr in ("_open_order", "_take_profit_limit_order", "_close_order"):
+                    tracked_order = getattr(executor, attr, None)
+                    if tracked_order is not None and tracked_order.order_id:
+                        tracked.add(tracked_order.order_id)
+        for record in orders:
+            order_id = record.get("order_id")
+            controller_id = record.get("controller_id")
+            if not order_id or order_id in tracked:
+                continue
+            if controller_id not in self.strategy.controllers:
+                running = list(self.strategy.controllers.keys())
+                if len(running) == 1:
+                    controller_id = running[0]
+                else:
+                    self.logger().warning(
+                        f"Kept order {order_id} was not reloaded because controller {controller_id or 'unknown'} is not running."
+                    )
+                    continue
+            try:
+                config = self._kept_order_executor_config(controller_id, record)
+            except Exception:
+                self.logger().exception(f"Could not rebuild kept order {order_id}.")
+                continue
+            executor = PositionExecutor(
+                strategy=self.strategy,
+                config=config,
+                update_interval=self.executors_update_interval,
+                max_retries=self.executors_max_retries,
+            )
+            if record.get("position") == "CLOSE" and not record.get("take_profit_order_id"):
+                executor.restore_tracked_orders(open_order_id=order_id)
+            else:
+                executor.restore_tracked_orders(
+                    open_order_id=order_id,
+                    take_profit_order_id=record.get("take_profit_order_id"),
+                )
+            executor.start()
+            self.active_executors.setdefault(controller_id, []).append(executor)
+            tracked.add(order_id)
+            if record.get("take_profit_order_id"):
+                tracked.add(record["take_profit_order_id"])
+            self.logger().info(f"Reloaded open order {order_id} for controller {controller_id}.")
+
+    def _kept_order_executor_config(self, controller_id: str, record: dict):
+        """Build an executor config that tracks a saved order instead of placing a new one.
+
+        Args:
+            controller_id: Running controller that will own the order.
+            record: One order from ``apollo_kept_orders.json``.
+
+        Returns:
+            A ``PositionExecutorConfig``. An entry uses the controller's take-profit
+            and stop settings. A close order is tracked by itself and does not place
+            another order when it fills.
+        """
+        from hummingbot.core.data_type.common import OrderType, TradeType
+        from hummingbot.strategy_v2.executors.position_executor.data_types import (
+            PositionExecutorConfig,
+            TripleBarrierConfig,
+        )
+
+        controller = self.strategy.controllers[controller_id]
+        configured_connector = getattr(controller.config, "connector_name", "") or ""
+        saved_connector = record.get("connector_name") or ""
+        if configured_connector == saved_connector or configured_connector == f"{saved_connector}_paper_trade":
+            connector_name = configured_connector
+        else:
+            connector_name = saved_connector
+        order_type_name = record.get("order_type") or "LIMIT"
+        if order_type_name not in OrderType.__members__:
+            order_type_name = "LIMIT"
+        barrier = TripleBarrierConfig(
+            take_profit=None,
+            open_order_type=OrderType[order_type_name],
+            take_profit_order_type=OrderType.MARKET,
+        )
+        if record.get("position") != "CLOSE":
+            configured = getattr(controller.config, "triple_barrier_config", None)
+            if configured is not None and hasattr(configured, "model_copy"):
+                barrier = configured.model_copy(deep=True)
+                barrier.open_order_type = OrderType[order_type_name]
+        return PositionExecutorConfig(
+            id=record["executor_id"],
+            controller_id=controller_id,
+            trading_pair=record["trading_pair"],
+            connector_name=connector_name,
+            side=TradeType[record["side"]],
+            entry_price=record["price"],
+            amount=record["amount"],
+            leverage=int(record.get("leverage") or 1),
+            triple_barrier_config=barrier,
+        )
+
+    @staticmethod
+    def _apollo_kept_order_path() -> str:
+        from os.path import join
+
+        from hummingbot import data_path
+        return join(data_path(), "apollo_kept_orders.json")
 
     def store_all_executors(self):
         from hummingbot.strategy_v2.controllers.order_budget import OrderBudgetGuard

@@ -786,16 +786,19 @@ class TradingCore:
             skip_order_cancellation: Whether to skip cancelling outstanding orders
         """
         try:
-            # Handle V2 strategy specific cleanup first
+            # Handle V2 strategy specific cleanup first. Position executors keep
+            # their live orders; a later cancel-all would remove them.
+            keep_exchange_orders = False
             if self.strategy and isinstance(self.strategy, StrategyV2Base):
                 await self.strategy.on_stop()
+                keep_exchange_orders = getattr(self.strategy, "_keep_exchange_orders", False) is True
 
             # Stop strategy if running
             if self._strategy_running:
                 await self.stop_strategy()
 
             # Cancel outstanding orders
-            if not skip_order_cancellation:
+            if not skip_order_cancellation and not keep_exchange_orders:
                 await self.cancel_outstanding_orders()
 
             # Stop all metrics collectors first

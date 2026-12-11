@@ -327,6 +327,9 @@ class StrategyV2Base(StrategyPyBase):
         Called when the strategy is stopped. Shuts down controllers, executors, and market data provider.
         """
         self._is_stop_triggered = True
+        # Executor shutdown decides which orders stay. The trading core must not
+        # follow this with a connector-wide cancel, or the kept orders are removed.
+        self._keep_exchange_orders = True
 
         # Stop controllers FIRST to prevent new executor actions
         for controller in self.controllers.values():

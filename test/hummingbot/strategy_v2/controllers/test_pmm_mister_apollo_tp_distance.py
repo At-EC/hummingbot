@@ -150,3 +150,76 @@ class TestPMMisterApolloTpDistance(TestCase):
         controller.market_data_provider.get_price_by_type.return_value = Decimal("104.95")
         # A maker sell cannot rest below the best ask, so the order lands next to 105.
         self.assertIsNone(controller.get_executor_config("buy_0", Decimal("100"), Decimal("1")))
+
+    def test_level_take_profit_scales_the_shared_distance(self):
+        controller = self._make_controller(
+            buy_spreads=[0.0005, 0.001],
+            buy_amounts_pct=[1, 1],
+            buy_take_profit_pct=[1, Decimal("0.5")],
+        )
+        # Buy level 0 keeps the full 1% distance: 100 -> 101.
+        full = controller.get_executor_config("buy_0", Decimal("100"), Decimal("1"))
+        self.assertEqual(full.triple_barrier_config.take_profit, Decimal("0.01"))
+        # Buy level 1 uses half: 100 -> 100.5.
+        half = controller.get_executor_config("buy_1", Decimal("100"), Decimal("1"))
+        self.assertEqual(half.triple_barrier_config.take_profit, Decimal("0.005"))
+
+    def test_scaled_take_profit_is_what_the_gap_check_uses(self):
+        controller = self._make_controller(
+            buy_spreads=[0.0005, 0.001],
+            buy_amounts_pct=[1, 1],
+            buy_take_profit_pct=[1, Decimal("0.5")],
+        )
+        # 101 is the full-distance take-profit, which is far from level 1's 100.5 target.
+        self._add_open_tp(controller, TradeType.BUY, Decimal("101"))
+        self.assertIsNotNone(controller.get_executor_config("buy_1", Decimal("100"), Decimal("1")))
+        controller.executors_info = []
+        self._add_open_tp(controller, TradeType.BUY, Decimal("100.5"))
+        self.assertIsNone(controller.get_executor_config("buy_1", Decimal("100"), Decimal("1")))
+
+    def test_omitted_take_profit_pct_keeps_every_level_at_full_distance(self):
+        config = PMMisterApolloConfig(
+            id="test",
+            connector_name="binance",
+            trading_pair="BTC-USDT",
+            buy_spreads=[0.0005, 0.001],
+            buy_amounts_pct=[1, 1],
+            take_profit=Decimal("0.01"),
+        )
+        self.assertEqual(config.buy_take_profit_pct, [Decimal("1"), Decimal("1")])
+        self.assertEqual(config.get_level_take_profit(TradeType.BUY, 1), Decimal("0.01"))
+
+    def test_take_profit_pct_must_match_spreads_and_stay_positive(self):
+        with self.assertRaises(ValueError):
+            PMMisterApolloConfig(
+                id="test",
+                connector_name="binance",
+                trading_pair="BTC-USDT",
+                buy_spreads=[0.0005, 0.001],
+                buy_amounts_pct=[1, 1],
+                buy_take_profit_pct=[1],
+            )
+        with self.assertRaises(ValueError):
+            PMMisterApolloConfig(
+                id="test",
+                connector_name="binance",
+                trading_pair="BTC-USDT",
+                buy_take_profit_pct=[0],
+            )
+        with self.assertRaises(ValueError):
+            PMMisterApolloConfig(
+                id="test",
+                connector_name="binance",
+                trading_pair="BTC-USDT",
+                take_profit=Decimal("0.6"),
+                sell_take_profit_pct=[2],
+            )
+
+    def test_sell_level_take_profit_scales_below_the_entry(self):
+        controller = self._make_controller(
+            sell_spreads=[0.0005, 0.001],
+            sell_amounts_pct=[1, 1],
+            sell_take_profit_pct=[1, Decimal("0.5")],
+        )
+        half = controller.get_executor_config("sell_1", Decimal("100"), Decimal("1"))
+        self.assertEqual(half.triple_barrier_config.take_profit, Decimal("0.005"))

@@ -54,6 +54,34 @@ tp_order_middle_closed_side_distance_tolerance_pct: '0.0005'
 
 With these values, a normal open take-profit blocks 0.1% on both sides. The lowest sell take-profit blocks 0.05% below it and 0.1% above it. The highest buy take-profit blocks 0.05% above it and 0.1% below it.
 
+## Per-level take profit
+
+`take_profit` is the base distance for every level. `buy_take_profit_pct` and `sell_take_profit_pct` scale it per entry level, in the same order as `buy_spreads` and `sell_spreads`.
+
+| | |
+|---|---|
+| Default | one `1` for each spread on that side |
+| Range | each value greater than `0` |
+| Live update | yes |
+| Length | one value per spread on that side |
+
+`1` keeps the full `take_profit`. `0.5` uses half of it. A buy at level 0 with `take_profit: 0.0001` and `buy_take_profit_pct: [1, 0.5]` rests its take-profit `0.0001` above the entry. Buy level 1 rests it `0.00005` above the entry. Sell levels use `sell_take_profit_pct` the same way.
+
+A sell take-profit price is `entry * (1 - distance)`. A sell fraction that makes `take_profit * fraction` reach 1 or more is rejected, because that order would rest at or below zero. Each value must be a finite number.
+
+The level's scaled distance is also the price used by the take-profit gap check. `global_take_profit` is separate and still closes the whole position.
+
+```yaml
+take_profit: '0.0001'
+buy_spreads: '0.0005,0.001'
+buy_amounts_pct: '1,1'
+buy_take_profit_pct:
+  - 1
+  - 0.5
+sell_take_profit_pct:
+  - 1
+```
+
 ## Stop and start
 
 `hbot stop` leaves a position executor's entry and take-profit on the exchange. Their order ids, executor config, and budget pause are saved. The next start reloads that executor and tracks the same orders instead of placing a second set. A take-profit that filled or was cancelled while the bot was down is not quoted again. A refresh while the bot is running still cancels the resting order it is replacing.
